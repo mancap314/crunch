@@ -2,6 +2,14 @@
   <img src="docs/logo.svg" alt="crunch — Pure C11 Columnar DataFrame Library" width="420">
 </p>
 
+<p align="center">
+  <a href="https://github.com/mancap314/crunch/actions/workflows/ci.yml"><img src="https://github.com/mancap314/crunch/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Standard-C11-00599C?style=flat&logo=c&logoColor=white" alt="Standard: C11">
+  <img src="https://img.shields.io/badge/SIMD-AVX2%20%7C%20Scalar-0284c7?style=flat" alt="SIMD: AVX2 | Scalar">
+  <img src="https://img.shields.io/badge/Sanitizers-ASan%20%7C%20UBSan-16a34a?style=flat" alt="Sanitizers: ASan | UBSan">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat" alt="License: MIT"></a>
+</p>
+
 # crunch
 
 A high-performance, 100% pure C11 **`dplyr`-style dataframe library** featuring fluent method chaining ([`iso-c-chaining`](https://opensource.googleblog.com/2026/11/fluent-interface-in-c-look-ma-no-this.html) pattern), lazy query optimization, SIMD-accelerated columnar execution, morsel-driven multithreading, and pure-C I/O connectors.
