@@ -1,0 +1,18 @@
+# CMake build outputs
+/build/
+CMakeUserPresets.json
+
+# Benchmark environments and Rust build outputs
+/benches/env_py/
+/benches/env_r/
+/benches/polars_cmp/target/
+
+# Compiled artifacts & caches
+*.o
+*.a
+*.so
+*.dylib
+*.out
+__pycache__/
+*.pyc
+.DS_Store
