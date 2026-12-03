@@ -83,4 +83,17 @@ A 100% pure C11, SIMD-accelerated, multithreaded `dplyr`-style dataframe library
 - [x] Valgrind leak verification across all connectors and `iso-c-chaining` error paths (0 bytes in use at exit across `test_phase0`, `test_phase2`, `test_phase3`)
 - [x] Coverage-guided `libFuzzer` + ASan harnesses for CSV (`fuzz/fuzz_csv.c`), Excel `.xlsx` (`fuzz/fuzz_xlsx.c`), and Parquet (`fuzz/fuzz_parquet.c`)
 - [x] End-to-end 5M-row performance suite (`benches/bench_phase4.c`)
-- [ ] External comparative benchmarks against DuckDB, Polars, and R `data.table` (not installed in current environment)
+- [ ] External comparative benchmarks against DuckDB (in-memory & Parquet/CSV scan-filter-groupby-join-sort suites alongside `benches/bench_cmp_crunch.c`, `benches/polars_cmp`, `benches/pyarrow_cmp.py`, and `benches/dplyr_cmp.R`)
+- [ ] External comparative benchmarks against R `data.table`
+
+---
+
+## Phase 5 — Out-of-Core (Out-of-Memory) DataFrames & Large-Scale Benchmarks
+- [ ] **Streaming & Memory-Budgeted Execution**
+  - [ ] Configurable memory budget (`CrExecOpts` / allocator cap) with spill-to-disk temporary storage
+  - [ ] Streaming morsel pipeline for Parquet/CSV scan -> `filter` -> `mutate` -> `select` -> `write_*` without materializing full tables in RAM
+- [ ] **External-Memory (Out-of-Core) Heavy Operators**
+  - [ ] External multi-way merge sort for `arrange()` when input exceeds RAM budget
+  - [ ] Partition-spilled 64-way hashing for `group_by`/`summarise`, `distinct`, and two-table `joins` (`inner`, `left`, `right`, `full`, `semi`, `anti`)
+- [ ] **Out-of-Memory Comparative Benchmark Suite**
+  - [ ] Memory-capped (larger-than-RAM dataset vs. `cgroup` / memory-limit budget) benchmarks for `crunch` vs. DuckDB (and Polars streaming) across CSV/Parquet ETL, `filter`, `group_by`/`summarise`, `arrange`, and `join` workloads

@@ -25,6 +25,8 @@ struct CrDf {
 
     /* Single-table verbs */
     CrDf *(*filter)(CrExpr *predicate);
+    CrDf *(*drop_na)(size_t n_cols, const char *const *cols);
+    CrDf *(*fill_na)(size_t n_exprs, CrExpr *const *exprs);
     CrDf *(*select)(size_t n_cols, const char *const *cols);
     CrDf *(*select_match)(CrColSelector pred);
     CrDf *(*rename)(size_t n_pairs, const CrRenamePair *pairs);

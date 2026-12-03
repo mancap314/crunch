@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "plan_internal.h"
 #include "crunch/expr.h"
 
 #include <stdlib.h>
@@ -128,6 +129,20 @@ CrExpr *cr_not(CrExpr *expr) {
     }
     e->lhs = adopt_expr(expr);
     return e;
+}
+
+CrExpr *cr_is_na(CrExpr *expr) {
+    CrExpr *e = alloc_expr(CR_EXPR_IS_NA);
+    if (!e) {
+        if (expr && atomic_load(&expr->refs) == 0) cr_expr_release(expr);
+        return NULL;
+    }
+    e->lhs = adopt_expr(expr);
+    return e;
+}
+
+CrExpr *cr_coalesce(CrExpr *lhs, CrExpr *rhs) {
+    return make_binary(CR_EXPR_COALESCE, lhs, rhs);
 }
 
 CrExpr *cr_as(const char *alias, CrExpr *expr) {
@@ -273,6 +288,19 @@ CrExpr *cr_expr_fold_constants(CrExpr *expr) {
         }
     }
 
+    if (expr->kind == CR_EXPR_IS_NA && fl) {
+        if (fl->kind >= CR_EXPR_LIT_I64 && fl->kind <= CR_EXPR_LIT_STR) {
+            cr_expr_release(adopt_expr(fl));
+            return cr_lit_bool(false);
+        }
+    }
+    if (expr->kind == CR_EXPR_COALESCE && fl) {
+        if (fl->kind >= CR_EXPR_LIT_I64 && fl->kind <= CR_EXPR_LIT_STR) {
+            if (fr) cr_expr_release(adopt_expr(fr));
+            return fl;
+        }
+    }
+
     if (fl || fr) {
         CrExpr *out = alloc_expr(expr->kind);
         if (out) {
@@ -321,9 +349,81 @@ CrStatus cr_expr_infer_type(const CrExpr *expr, const CrTable *tbl,
             return CR_OK;
         case CR_EXPR_ALIAS:
             return cr_expr_infer_type(expr->lhs, tbl, out_type, err);
-        case CR_EXPR_NOT:
+        case CR_EXPR_NOT: {
+            CrDType ct;
+            CrStatus st = expr->lhs ? cr_expr_infer_type(expr->lhs, tbl, &ct, err)
+                                    : CR_ERR_INVALID_ARG;
+            if (st != CR_OK) {
+                if (!expr->lhs) {
+                    cr_error_set(err, CR_ERR_INVALID_ARG,
+                                 "NULL operand in not()");
+                }
+                return st;
+            }
             *out_type = CR_TYPE_BOOL;
             return CR_OK;
+        }
+        case CR_EXPR_IS_NA: {
+            CrDType ct;
+            if (!expr->lhs) {
+                cr_error_set(err, CR_ERR_INVALID_ARG,
+                             "NULL operand in is_na()");
+                return CR_ERR_INVALID_ARG;
+            }
+            CrStatus st = cr_expr_infer_type(expr->lhs, tbl, &ct, err);
+            if (st != CR_OK) return st;
+            *out_type = CR_TYPE_BOOL;
+            return CR_OK;
+        }
+        case CR_EXPR_COALESCE: {
+            CrDType lt, rt;
+            if (!expr->lhs || !expr->rhs) {
+                cr_error_set(err, CR_ERR_INVALID_ARG,
+                             "NULL operand in coalesce()");
+                return CR_ERR_INVALID_ARG;
+            }
+            CrStatus st = cr_expr_infer_type(expr->lhs, tbl, &lt, err);
+            if (st != CR_OK) return st;
+            st = cr_expr_infer_type(expr->rhs, tbl, &rt, err);
+            if (st != CR_OK) return st;
+            if (lt == CR_TYPE_DICT || rt == CR_TYPE_DICT) {
+                if ((lt == CR_TYPE_STR || lt == CR_TYPE_DICT) &&
+                    (rt == CR_TYPE_STR || rt == CR_TYPE_DICT)) {
+                    *out_type = CR_TYPE_STR;
+                    return CR_OK;
+                }
+                cr_error_set(err, CR_ERR_TYPE_MISMATCH,
+                             "Incompatible types in coalesce()");
+                return CR_ERR_TYPE_MISMATCH;
+            }
+            if (lt == rt) {
+                *out_type = lt;
+                return CR_OK;
+            }
+            if ((lt == CR_TYPE_F64 && (rt == CR_TYPE_I64 || rt == CR_TYPE_I32)) ||
+                (rt == CR_TYPE_F64 && (lt == CR_TYPE_I64 || lt == CR_TYPE_I32))) {
+                *out_type = CR_TYPE_F64;
+                return CR_OK;
+            }
+            if ((lt == CR_TYPE_I64 && rt == CR_TYPE_I32) ||
+                (rt == CR_TYPE_I64 && lt == CR_TYPE_I32)) {
+                *out_type = CR_TYPE_I64;
+                return CR_OK;
+            }
+            if ((lt == CR_TYPE_TIMESTAMP_US && rt == CR_TYPE_I64) ||
+                (rt == CR_TYPE_TIMESTAMP_US && lt == CR_TYPE_I64)) {
+                *out_type = CR_TYPE_TIMESTAMP_US;
+                return CR_OK;
+            }
+            if ((lt == CR_TYPE_DATE32 && rt == CR_TYPE_I32) ||
+                (rt == CR_TYPE_DATE32 && lt == CR_TYPE_I32)) {
+                *out_type = CR_TYPE_DATE32;
+                return CR_OK;
+            }
+            cr_error_set(err, CR_ERR_TYPE_MISMATCH,
+                         "Incompatible types in coalesce()");
+            return CR_ERR_TYPE_MISMATCH;
+        }
         case CR_EXPR_EQ:
         case CR_EXPR_NE:
         case CR_EXPR_LT:
@@ -617,6 +717,18 @@ static bool eval_row_f64(const CrExpr *expr, const CrTable *tbl, size_t row,
             return true;
         case CR_EXPR_ALIAS:
             return eval_row_f64(expr->lhs, tbl, row, out_val, out_valid, err);
+        case CR_EXPR_COALESCE: {
+            bool lvalid = false;
+            double lv = 0.0;
+            if (!eval_row_f64(expr->lhs, tbl, row, &lv, &lvalid, err))
+                return false;
+            if (lvalid) {
+                *out_valid = true;
+                *out_val = lv;
+                return true;
+            }
+            return eval_row_f64(expr->rhs, tbl, row, out_val, out_valid, err);
+        }
         case CR_EXPR_ADD:
         case CR_EXPR_SUB:
         case CR_EXPR_MUL:
@@ -661,9 +773,9 @@ static bool eval_row_i64(const CrExpr *expr, const CrTable *tbl, size_t row,
                 return true;
             }
             *out_valid = true;
-            if (c->dtype == CR_TYPE_I64) {
+            if (c->dtype == CR_TYPE_I64 || c->dtype == CR_TYPE_TIMESTAMP_US) {
                 *out_val = ((const int64_t *)c->data)[row];
-            } else if (c->dtype == CR_TYPE_I32) {
+            } else if (c->dtype == CR_TYPE_I32 || c->dtype == CR_TYPE_DATE32) {
                 *out_val = (int64_t)((const int32_t *)c->data)[row];
             } else {
                 cr_error_set(err, CR_ERR_TYPE_MISMATCH,
@@ -678,6 +790,18 @@ static bool eval_row_i64(const CrExpr *expr, const CrTable *tbl, size_t row,
             return true;
         case CR_EXPR_ALIAS:
             return eval_row_i64(expr->lhs, tbl, row, out_val, out_valid, err);
+        case CR_EXPR_COALESCE: {
+            bool lvalid = false;
+            int64_t lv = 0;
+            if (!eval_row_i64(expr->lhs, tbl, row, &lv, &lvalid, err))
+                return false;
+            if (lvalid) {
+                *out_valid = true;
+                *out_val = lv;
+                return true;
+            }
+            return eval_row_i64(expr->rhs, tbl, row, out_val, out_valid, err);
+        }
         case CR_EXPR_ADD:
         case CR_EXPR_SUB:
         case CR_EXPR_MUL: {
@@ -723,6 +847,68 @@ static bool cmp_sv(const CrStringView *a, const char *b, size_t blen,
     }
 }
 
+static CrStringView sv_from_cstr(const char *s) {
+    CrStringView sv = {0};
+    size_t len = s ? strlen(s) : 0u;
+    sv.len = (uint32_t)len;
+    if (len <= CR_STR_INLINE_MAX) {
+        if (len > 0) memcpy(sv.prefix, s, len);
+    } else {
+        memcpy(sv.prefix, s, 4u);
+        sv.data.ptr = s;
+    }
+    return sv;
+}
+
+static bool eval_row_sv(const CrExpr *expr, const CrTable *tbl, size_t row,
+                        CrStringView *out_sv, bool *out_valid, CrError *err) {
+    switch (expr->kind) {
+        case CR_EXPR_COL: {
+            ptrdiff_t idx = cr_table_find_col(tbl, expr->name);
+            if (idx < 0) {
+                cr_error_set(err, CR_ERR_NOT_FOUND, "Column '%s' not found",
+                             expr->name);
+                return false;
+            }
+            const CrColumn *c = &tbl->cols[idx];
+            if (c->dtype != CR_TYPE_STR && c->dtype != CR_TYPE_DICT) {
+                cr_error_set(err, CR_ERR_TYPE_MISMATCH,
+                             "Column '%s' is not string", expr->name);
+                return false;
+            }
+            if (!cr_column_is_valid(c, row)) {
+                *out_valid = false;
+                return true;
+            }
+            *out_valid = true;
+            *out_sv = cr_column_get_sv(c, row);
+            return true;
+        }
+        case CR_EXPR_LIT_STR:
+            *out_valid = true;
+            *out_sv = sv_from_cstr(expr->lit.str);
+            return true;
+        case CR_EXPR_ALIAS:
+            return eval_row_sv(expr->lhs, tbl, row, out_sv, out_valid, err);
+        case CR_EXPR_COALESCE: {
+            bool lvalid = false;
+            CrStringView lv = {0};
+            if (!eval_row_sv(expr->lhs, tbl, row, &lv, &lvalid, err))
+                return false;
+            if (lvalid) {
+                *out_valid = true;
+                *out_sv = lv;
+                return true;
+            }
+            return eval_row_sv(expr->rhs, tbl, row, out_sv, out_valid, err);
+        }
+        default:
+            cr_error_set(err, CR_ERR_TYPE_MISMATCH,
+                         "Expression does not evaluate to string");
+            return false;
+    }
+}
+
 static bool eval_row_bool(const CrExpr *expr, const CrTable *tbl, size_t row,
                           bool *out_val, bool *out_valid, CrError *err) {
     switch (expr->kind) {
@@ -730,6 +916,62 @@ static bool eval_row_bool(const CrExpr *expr, const CrTable *tbl, size_t row,
             *out_valid = true;
             *out_val = expr->lit.b;
             return true;
+        case CR_EXPR_ALIAS:
+            return eval_row_bool(expr->lhs, tbl, row, out_val, out_valid, err);
+        case CR_EXPR_COALESCE: {
+            bool lvalid = false, lv = false;
+            if (!eval_row_bool(expr->lhs, tbl, row, &lv, &lvalid, err))
+                return false;
+            if (lvalid) {
+                *out_valid = true;
+                *out_val = lv;
+                return true;
+            }
+            return eval_row_bool(expr->rhs, tbl, row, out_val, out_valid, err);
+        }
+        case CR_EXPR_IS_NA: {
+            if (!expr->lhs) {
+                cr_error_set(err, CR_ERR_INVALID_ARG,
+                             "NULL operand in is_na()");
+                return false;
+            }
+            if (expr->lhs->kind == CR_EXPR_COL) {
+                ptrdiff_t idx = cr_table_find_col(tbl, expr->lhs->name);
+                if (idx < 0) {
+                    cr_error_set(err, CR_ERR_NOT_FOUND, "Column '%s' not found",
+                                 expr->lhs->name);
+                    return false;
+                }
+                *out_valid = true;
+                *out_val = !cr_column_is_valid(&tbl->cols[idx], row);
+                return true;
+            }
+            CrDType dt;
+            if (cr_expr_infer_type(expr->lhs, tbl, &dt, err) != CR_OK)
+                return false;
+            bool sub_valid = false;
+            if (dt == CR_TYPE_BOOL) {
+                bool bv = false;
+                if (!eval_row_bool(expr->lhs, tbl, row, &bv, &sub_valid, err))
+                    return false;
+            } else if (dt == CR_TYPE_STR || dt == CR_TYPE_DICT) {
+                CrStringView sv = {0};
+                if (!eval_row_sv(expr->lhs, tbl, row, &sv, &sub_valid, err))
+                    return false;
+            } else if (dt == CR_TYPE_I64 || dt == CR_TYPE_I32 ||
+                       dt == CR_TYPE_TIMESTAMP_US || dt == CR_TYPE_DATE32) {
+                int64_t iv = 0;
+                if (!eval_row_i64(expr->lhs, tbl, row, &iv, &sub_valid, err))
+                    return false;
+            } else {
+                double dv = 0.0;
+                if (!eval_row_f64(expr->lhs, tbl, row, &dv, &sub_valid, err))
+                    return false;
+            }
+            *out_valid = true;
+            *out_val = !sub_valid;
+            return true;
+        }
         case CR_EXPR_COL: {
             ptrdiff_t idx = cr_table_find_col(tbl, expr->name);
             if (idx < 0) {
@@ -1010,6 +1252,53 @@ CrStatus cr_expr_eval_filter_sel(const CrExpr *expr, const CrTable *tbl,
         }
     }
 
+    /* Fast path for is_na(col) and not(is_na(col)) */
+    if ((expr->kind == CR_EXPR_IS_NA && expr->lhs &&
+         expr->lhs->kind == CR_EXPR_COL) ||
+        (expr->kind == CR_EXPR_NOT && expr->lhs &&
+         expr->lhs->kind == CR_EXPR_IS_NA && expr->lhs->lhs &&
+         expr->lhs->lhs->kind == CR_EXPR_COL)) {
+        bool want_na = (expr->kind == CR_EXPR_IS_NA);
+        const char *cname =
+            want_na ? expr->lhs->name : expr->lhs->lhs->name;
+        ptrdiff_t idx = cr_table_find_col(tbl, cname);
+        if (idx < 0) {
+            cr_error_set(err, CR_ERR_NOT_FOUND, "Column '%s' not found",
+                         cname ? cname : "");
+            return CR_ERR_NOT_FOUND;
+        }
+        const CrColumn *col = &tbl->cols[idx];
+        if (!col->validity) {
+            if (want_na) {
+                *out_count = 0;
+            } else if (in_sel) {
+                size_t cnt = end - start;
+                if (cnt > 0) memcpy(out_sel, in_sel + start, cnt * sizeof(uint32_t));
+                *out_count = cnt;
+            } else {
+                size_t cnt = 0;
+                for (size_t r = start; r < end; r++) out_sel[cnt++] = (uint32_t)r;
+                *out_count = cnt;
+            }
+            return CR_OK;
+        }
+        size_t cnt = 0;
+        if (in_sel) {
+            for (size_t i = start; i < end; i++) {
+                uint32_t r = in_sel[i];
+                bool valid = cr_column_is_valid(col, r);
+                if (want_na ? !valid : valid) out_sel[cnt++] = r;
+            }
+        } else {
+            for (size_t r = start; r < end; r++) {
+                bool valid = cr_column_is_valid(col, r);
+                if (want_na ? !valid : valid) out_sel[cnt++] = (uint32_t)r;
+            }
+        }
+        *out_count = cnt;
+        return CR_OK;
+    }
+
     size_t n = 0;
     for (size_t i = start; i < end; i++) {
         size_t r = in_sel ? in_sel[i] : i;
@@ -1032,15 +1321,17 @@ CrStatus cr_expr_eval_filter_range(const CrExpr *expr, const CrTable *tbl,
                                    out_count, err);
 }
 
-CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
-                           const uint32_t *sel, size_t start, size_t end,
-                           CrColumn *dst, size_t dst_offset, CrError *err) {
+CrStatus cr_expr_eval_into_arena(const CrExpr *expr, const CrTable *tbl,
+                                 const uint32_t *sel, size_t start, size_t end,
+                                 CrColumn *dst, size_t dst_offset,
+                                 CrArena *str_arena, CrError *err) {
     if (!expr || !tbl || !dst) {
         cr_error_set(err, CR_ERR_INVALID_ARG, "NULL argument in eval_into");
         return CR_ERR_INVALID_ARG;
     }
     const CrExpr *inner = (expr->kind == CR_EXPR_ALIAS) ? expr->lhs : expr;
     size_t n = end - start;
+    CrArena *sa = str_arena ? str_arena : &dst->storage->str_arena;
 
 #if CR_HAS_X86_SIMD_DISPATCH
     if (cr_cpu_features().avx2 &&
@@ -1154,7 +1445,8 @@ CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
             } else {
                 ((double *)dst->data)[out_r] = val;
             }
-        } else if (dst->dtype == CR_TYPE_I64) {
+        } else if (dst->dtype == CR_TYPE_I64 ||
+                   dst->dtype == CR_TYPE_TIMESTAMP_US) {
             int64_t val = 0;
             bool valid = false;
             if (!eval_row_i64(inner, tbl, r, &val, &valid, err)) {
@@ -1164,6 +1456,17 @@ CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
                 cr_column_set_null(dst, out_r, true);
             } else {
                 ((int64_t *)dst->data)[out_r] = val;
+            }
+        } else if (dst->dtype == CR_TYPE_I32 || dst->dtype == CR_TYPE_DATE32) {
+            int64_t val = 0;
+            bool valid = false;
+            if (!eval_row_i64(inner, tbl, r, &val, &valid, err)) {
+                return err ? err->code : CR_ERR_INTERNAL;
+            }
+            if (!valid) {
+                cr_column_set_null(dst, out_r, true);
+            } else {
+                ((int32_t *)dst->data)[out_r] = (int32_t)val;
             }
         } else if (dst->dtype == CR_TYPE_BOOL) {
             bool val = false, valid = false;
@@ -1175,6 +1478,31 @@ CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
             } else {
                 ((uint8_t *)dst->data)[out_r] = val ? 1u : 0u;
             }
+        } else if (dst->dtype == CR_TYPE_STR) {
+            CrStringView sv = {0};
+            bool valid = false;
+            if (!eval_row_sv(inner, tbl, r, &sv, &valid, err)) {
+                return err ? err->code : CR_ERR_INTERNAL;
+            }
+            if (!valid) {
+                cr_column_set_null(dst, out_r, true);
+                ((CrStringView *)dst->data)[out_r] = (CrStringView){0};
+            } else if (sv.len <= CR_STR_INLINE_MAX) {
+                CrStringView clean = {0};
+                clean.len = sv.len;
+                if (sv.len > 0) memcpy(clean.prefix, sv.prefix, sv.len);
+                ((CrStringView *)dst->data)[out_r] = clean;
+            } else {
+                CrStringView copy = {0};
+                copy.len = sv.len;
+                memcpy(copy.prefix, sv.prefix, 4u);
+                copy.data.ptr = cr_arena_strdup(sa, cr_sv_ptr(&sv), sv.len);
+                if (!copy.data.ptr) {
+                    cr_error_set(err, CR_ERR_OOM, "Out of memory");
+                    return CR_ERR_OOM;
+                }
+                ((CrStringView *)dst->data)[out_r] = copy;
+            }
         } else {
             cr_error_set(err, CR_ERR_TYPE_MISMATCH,
                          "Unsupported target column dtype in mutate");
@@ -1182,4 +1510,11 @@ CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
         }
     }
     return CR_OK;
+}
+
+CrStatus cr_expr_eval_into(const CrExpr *expr, const CrTable *tbl,
+                           const uint32_t *sel, size_t start, size_t end,
+                           CrColumn *dst, size_t dst_offset, CrError *err) {
+    return cr_expr_eval_into_arena(expr, tbl, sel, start, end, dst, dst_offset,
+                                   NULL, err);
 }

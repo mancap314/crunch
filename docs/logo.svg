@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 436 120" width="436" height="120" role="img" aria-label="crunch — Pure C11 Columnar DataFrame Library">
+  <!-- Card frame (clean contrast on both light and dark GitHub backgrounds) -->
+  <rect x="2" y="2" width="432" height="116" rx="18" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+
+  <!-- Geometric "C" bracket framing 3 columnar SoA bars -->
+  <path d="M 78 26 H 44 Q 30 26 30 40 V 80 Q 30 94 44 94 H 78"
+        fill="none" stroke="#38bdf8" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Column 1 (teal cells) -->
+  <rect x="46" y="41" width="11" height="10" rx="2.5" fill="#22d3ee" stroke="none"/>
+  <rect x="46" y="55" width="11" height="10" rx="2.5" fill="#06b6d4" stroke="none"/>
+  <rect x="46" y="69" width="11" height="10" rx="2.5" fill="#0891b2" stroke="none"/>
+
+  <!-- Column 2 (blue cells) -->
+  <rect x="62" y="36" width="11" height="12" rx="2.5" fill="#60a5fa" stroke="none"/>
+  <rect x="62" y="51" width="11" height="17" rx="2.5" fill="#3b82f6" stroke="none"/>
+  <rect x="62" y="71" width="11" height="13" rx="2.5" fill="#2563eb" stroke="none"/>
+
+  <!-- Column 3 (amber highlighted column) -->
+  <rect x="78" y="43" width="11" height="9" rx="2.5" fill="#fbbf24" stroke="none"/>
+  <rect x="78" y="55" width="11" height="10" rx="2.5" fill="#f59e0b" stroke="none"/>
+  <rect x="78" y="68" width="11" height="9" rx="2.5" fill="#d97706" stroke="none"/>
+
+  <!-- Fluent pipeline chevron (->$$) -->
+  <path d="M 97 51 L 107 60 L 97 69"
+        fill="none" stroke="#f8fafc" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Wordmark & concise tagline -->
+  <text x="128" y="64"
+        font-family="DejaVu Sans, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+        font-size="44" font-weight="700" fill="#f8fafc" stroke="none">crunch</text>
+  <text x="130" y="88"
+        font-family="DejaVu Sans, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+        font-size="12" font-weight="600" letter-spacing="0.8" fill="#cbd5e1" stroke="none">PURE C11 COLUMNAR DATAFRAMES</text>
+</svg>

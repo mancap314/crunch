@@ -32,6 +32,8 @@ typedef enum CrExprKind {
     CR_EXPR_AND,
     CR_EXPR_OR,
     CR_EXPR_NOT,
+    CR_EXPR_IS_NA,
+    CR_EXPR_COALESCE,
     CR_EXPR_ALIAS,
     CR_EXPR_WIN_ROW_NUMBER,
     CR_EXPR_WIN_COUNT,
@@ -83,6 +85,8 @@ CrExpr *cr_ge(CrExpr *lhs, CrExpr *rhs);
 CrExpr *cr_and(CrExpr *lhs, CrExpr *rhs);
 CrExpr *cr_or(CrExpr *lhs, CrExpr *rhs);
 CrExpr *cr_not(CrExpr *expr);
+CrExpr *cr_is_na(CrExpr *expr);
+CrExpr *cr_coalesce(CrExpr *lhs, CrExpr *rhs);
 
 CrExpr *cr_as(const char *alias, CrExpr *expr);
 

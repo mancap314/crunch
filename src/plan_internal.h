@@ -11,6 +11,8 @@ typedef enum CrPlanKind {
     CR_PLAN_SCAN_POSTGRES,
     CR_PLAN_SCAN_XLSX,
     CR_PLAN_FILTER,
+    CR_PLAN_DROP_NA,
+    CR_PLAN_FILL_NA,
     CR_PLAN_SELECT,
     CR_PLAN_SELECT_MATCH,
     CR_PLAN_RENAME,
@@ -122,5 +124,11 @@ CrTable *cr_io_read_parquet_filtered(const char *path, CrParquetReadOpts opts,
 /* Internal unzeroed column allocation for callers overwriting all elements. */
 CrStatus cr_column_init_uninit(CrColumn *col, const char *name, CrDType dtype,
                                size_t capacity);
+
+/* Internal expression evaluation targeting a caller-provided string arena. */
+CrStatus cr_expr_eval_into_arena(const CrExpr *expr, const CrTable *tbl,
+                                 const uint32_t *sel, size_t start, size_t end,
+                                 CrColumn *dst, size_t dst_offset,
+                                 CrArena *str_arena, CrError *err);
 
 #endif /* CRUNCH_PLAN_INTERNAL_H */

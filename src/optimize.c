@@ -99,6 +99,8 @@ static CrExpr *rewrite_expr_rename(const CrExpr *e, size_t n_renames,
     switch (e->kind) {
         case CR_EXPR_ALIAS: return cr_as(e->name, nl);
         case CR_EXPR_NOT: return cr_not(nl);
+        case CR_EXPR_IS_NA: return cr_is_na(nl);
+        case CR_EXPR_COALESCE: return cr_coalesce(nl, nr);
         case CR_EXPR_ADD: return cr_add(nl, nr);
         case CR_EXPR_SUB: return cr_sub(nl, nr);
         case CR_EXPR_MUL: return cr_mul(nl, nr);
@@ -436,9 +438,9 @@ static void pushdown_pass(CrPlanNode *node, const StrSet *needed,
                           const CrExpr *pushed_pred) {
     if (!node) return;
 
-    /* Dead mutate column pruning when needed set is known */
-    if (node->kind == CR_PLAN_MUTATE && !needed->all &&
-        node->n_exprs > 1u) {
+    /* Dead mutate / fill_na column pruning when needed set is known */
+    if ((node->kind == CR_PLAN_MUTATE || node->kind == CR_PLAN_FILL_NA) &&
+        !needed->all && node->n_exprs > 1u) {
         size_t keep_cnt = 0;
         for (size_t i = 0; i < node->n_exprs; i++) {
             if (ss_contains(needed, node->exprs[i]->name)) keep_cnt++;
@@ -530,6 +532,33 @@ static void pushdown_pass(CrPlanNode *node, const StrSet *needed,
                 collect_expr_cols(node->predicate, &child_need);
             }
             child_pred = node->predicate;
+            break;
+
+        case CR_PLAN_DROP_NA:
+            if (needed->all || node->n_cols == 0) {
+                ss_init_all(&child_need);
+            } else {
+                ss_init_empty(&child_need);
+                for (size_t i = 0; i < needed->len; i++)
+                    ss_add(&child_need, needed->items[i]);
+                for (size_t i = 0; i < node->n_cols; i++)
+                    ss_add(&child_need, node->col_names[i]);
+            }
+            child_pred = pushed_pred;
+            break;
+
+        case CR_PLAN_FILL_NA:
+            if (needed->all) ss_init_all(&child_need);
+            else {
+                ss_init_empty(&child_need);
+                for (size_t i = 0; i < needed->len; i++)
+                    ss_add(&child_need, needed->items[i]);
+                for (size_t i = 0; i < node->n_exprs; i++) {
+                    if (node->exprs[i]->name)
+                        ss_add(&child_need, node->exprs[i]->name);
+                    collect_expr_cols(node->exprs[i], &child_need);
+                }
+            }
             break;
 
         case CR_PLAN_MUTATE:

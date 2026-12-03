@@ -25,6 +25,8 @@
 #define lit_bool(v) cr_lit_bool(v)
 #define lit_str(v) cr_lit_str(v)
 #define as(alias, expr) cr_as(alias, expr)
+#define is_na(expr) cr_is_na(expr)
+#define coalesce(a, b) cr_coalesce(a, b)
 
 #define cols(...) CR_COLS(__VA_ARGS__)
 #define all_cols CR_ALL_COLS

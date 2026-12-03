@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.svg" alt="crunch — Pure C11 Columnar DataFrame Library" width="420">
+</p>
+
 # crunch
 
 A high-performance, 100% pure C11 **`dplyr`-style dataframe library** featuring fluent method chaining ([`iso-c-chaining`](https://opensource.googleblog.com/2026/11/fluent-interface-in-c-look-ma-no-this.html) pattern), lazy query optimization, SIMD-accelerated columnar execution, morsel-driven multithreading, and pure-C I/O connectors.
@@ -11,13 +15,14 @@ A high-performance, 100% pure C11 **`dplyr`-style dataframe library** featuring 
   - Sticky `CrError` propagation across chains (errors never cause `NULL` dereferences mid-pipeline).
   - Define `CR_NO_SHORT_NAMES` before `#include "crunch/crunch.h"` for strict ISO C builds without `$`/`$$` macros.
 - **Lazy Optimizer & Fused Execution:**
-  - Constant folding (`cr_expr_fold_constants`), algebraic filter pushdown (below `arrange`, `select`, `relocate`, `rename`, and non-conflicting `mutate`), dead `mutate()` column pruning, projection pushdown, Parquet row-group min/max pruning, SQLite/PostgreSQL SQL `WHERE` pushdown, and fused selection-vector `filter + mutate`.
+  - Constant folding (`cr_expr_fold_constants`), algebraic filter pushdown (below `arrange`, `select`, `relocate`, `rename`, `fill_na`, `drop_na`, and non-conflicting `mutate`), dead `mutate()` / `fill_na()` column pruning, projection pushdown, Parquet row-group min/max pruning, SQLite/PostgreSQL SQL `WHERE` pushdown, and fused selection-vector `filter + mutate`.
 - **High-Performance Columnar Storage:**
-  - 64-byte aligned Structure-of-Arrays (SoA) columns with atomic refcounted `CrColumnStorage` for zero-copy sharing across `select`, `rename`, `relocate`, and unmodified columns in `mutate`.
+  - 64-byte aligned Structure-of-Arrays (SoA) columns with atomic refcounted `CrColumnStorage` for zero-copy sharing across `select`, `rename`, `relocate`, and unmodified columns in `mutate` / `fill_na`.
   - 16-byte inline-prefix `CrStringView` (strings ≤ 12 bytes stored inline with zero heap indirection), optional 1-bit-per-row validity bitmaps, and `CR_TYPE_DICT` dictionary encoding.
   - Runtime-dispatched AVX2 SIMD kernels (`f64`/`i64` comparisons & arithmetic, dictionary equality) + persistent work-stealing `pthread` pool (`CR_MORSEL_SIZE = 65536`).
 - **Complete Phase-1/Phase-3 Verb Suite:**
-  - Single-table: `filter`, `select`, `select_match` (`cr_starts_with`, `cr_ends_with`, `cr_contains`), `rename`, `relocate` (`cr_front`, `cr_before`, `cr_after`), `mutate`, `transmute`, `distinct`, `slice`, `head`, `tail`.
+  - Single-table: `filter`, `select`, `select_match` (`cr_starts_with`, `cr_ends_with`, `cr_contains`), `rename`, `relocate` (`cr_front`, `cr_before`, `cr_after`), `mutate`, `transmute`, `drop_na` (`cols(...)` / `all_cols`), `fill_na`, `distinct`, `slice`, `head`, `tail`.
+  - Null/NA expressions: `is_na` (`cr_is_na`), `cr_not(is_na(...))`, and `coalesce` (`cr_coalesce`) across numeric, boolean, temporal, string, and dictionary columns.
   - Sorting: `arrange` (`asc`, `desc`) with parallel chunked LSD radix sort + multi-key merge.
   - Grouping & Aggregation: `group_by`, `ungroup`, `summarise` (`agg_count`, `agg_sum`, `agg_mean`, `agg_min`, `agg_max`, `agg_var`, `agg_sd`, `agg_n_distinct`, `agg_median`, `agg_quantile`) via lock-free 64-way radix-partitioned hashing.
   - Grouped Window `mutate()`: `win_row_number`, `win_count`, `win_sum`, `win_mean`, `win_min`, `win_max`, `win_lag`, `win_lead`.

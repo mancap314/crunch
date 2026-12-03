@@ -66,6 +66,8 @@ Invoke these via `->` on any `CrDf*` chain. Intermediate `refs == 0` handles are
 | `df->relocate(size_t n_cols, const char *const *cols, CrRelocateOpts opts)` | Moves columns to front, before, or after an anchor column zero-copy (`cr_front()`, `cr_before("col")`, `cr_after("col")`). |
 | `df->mutate(size_t n_exprs, CrExpr *const *exprs)` | Adds or overwrites columns using `as("name", expr)`. Respects active `group_by()` for window expressions. Helper: `exprs(...)`. |
 | `df->transmute(size_t n_exprs, CrExpr *const *exprs)` | Like `mutate()`, but drops all columns not listed in `exprs`. |
+| `df->drop_na(size_t n_cols, const char *const *cols)` | Drops rows containing `NA` in any listed column (`all_cols` / `0, NULL` checks all columns). Zero-copy no-op when none of the checked columns have a validity bitmap. |
+| `df->fill_na(size_t n_exprs, CrExpr *const *exprs)` | Replaces `NA` values in existing named columns in place via `as("col", fallback_expr)` (`coalesce(col("col"), fallback_expr)`), preserving column order and sharing zero-copy when a target column has no `NA`s and matching type. Helper: `exprs(...)`. |
 | `df->distinct(size_t n_cols, const char *const *cols)` | Parallel hash deduplication on `cols` (pass `all_cols` / `0, NULL` for all columns), preserving first-occurrence order. |
 | `df->slice(size_t offset, size_t count)` | Keeps `count` rows starting at `offset` via selection vector. |
 | `df->head(size_t count)` | Equivalent to `slice(0, count)`. |
@@ -126,9 +128,9 @@ All join methods accept `right` as either an inline fluent chain (`cr_df_from_ta
 | :--- | :--- | :--- |
 | `_Generic((obj), CrDf *: cr_df_bind(obj))` | `$(obj)` | Binds a saved `CrDf*` to resume chaining. |
 | `collect()` | `$$` | Terminal collection operator (`df->$$` → `df->collect()`). |
-| `CR_COLS(...)` | `cols(...)` | Passes `(count, (const char *[]){...})` to `select`, `group_by`, `distinct`, `relocate`, `pivot_longer`. |
-| `CR_ALL_COLS` | `all_cols` | `0u, NULL` (used with `distinct(all_cols)`). |
-| `CR_EXPRS(...)` | `exprs(...)` | Passes `(count, (CrExpr *[]){...})` to `mutate` / `transmute`. |
+| `CR_COLS(...)` | `cols(...)` | Passes `(count, (const char *[]){...})` to `select`, `group_by`, `distinct`, `drop_na`, `relocate`, `pivot_longer`. |
+| `CR_ALL_COLS` | `all_cols` | `0u, NULL` (used with `distinct(all_cols)` and `drop_na(all_cols)`). |
+| `CR_EXPRS(...)` | `exprs(...)` | Passes `(count, (CrExpr *[]){...})` to `mutate`, `transmute`, and `fill_na`. |
 | `CR_KEYS(...)` | `keys(...)` | Passes `(count, (CrSortKey[]){...})` to `arrange`. |
 | `CR_AGGS(...)` | `aggs(...)` | Passes `(count, (CrAgg[]){...})` to `summarise`. |
 | `CR_RENAMES(...)` | `renames(...)` | Passes `(count, (CrRenamePair[]){...})` to `rename`. |
@@ -219,6 +221,13 @@ Expression constructors return unowned `refs = 0` nodes that are automatically a
 | `CrExpr *cr_and(CrExpr *lhs, CrExpr *rhs)` | Logical AND (`lhs && rhs`). |
 | `CrExpr *cr_or(CrExpr *lhs, CrExpr *rhs)` | Logical OR (`lhs \|\| rhs`). |
 | `CrExpr *cr_not(CrExpr *expr)` | Logical NOT (`!expr`). |
+
+### NA / Null Handling Expressions
+
+| Function | Short Name | Description |
+| :--- | :--- | :--- |
+| `CrExpr *cr_is_na(CrExpr *expr)` | `is_na(expr)` | Evaluates to valid `CR_TYPE_BOOL` (`true` if `expr` is `NA`, `false` otherwise; does not propagate null validity, so `cr_not(is_na(col("x")))` keeps non-`NA` rows). |
+| `CrExpr *cr_coalesce(CrExpr *lhs, CrExpr *rhs)` | `coalesce(a, b)` | Returns `lhs` when valid (non-`NA`), otherwise evaluates `rhs` (`f64`, `i64`, `i32`, `bool`, `str`, `dict`, `date32`, `timestamp_us`). |
 
 ### Grouped Window Expressions
 

@@ -107,6 +107,8 @@ static CrDf *df_self(void) {
 }
 
 static CrDf *df_filter(CrExpr *predicate);
+static CrDf *df_drop_na(size_t n_cols, const char *const *cols);
+static CrDf *df_fill_na(size_t n_exprs, CrExpr *const *exprs);
 static CrDf *df_select(size_t n_cols, const char *const *cols);
 static CrDf *df_select_match(CrColSelector pred);
 static CrDf *df_rename(size_t n_pairs, const CrRenamePair *pairs);
@@ -157,6 +159,8 @@ static CrDf *df_alloc(CrPlanNode *plan, const CrError *err) {
     if (!df) return NULL;
 
     df->filter = df_filter;
+    df->drop_na = df_drop_na;
+    df->fill_na = df_fill_na;
     df->select = df_select;
     df->select_match = df_select_match;
     df->rename = df_rename;
@@ -251,6 +255,24 @@ static CrDf *df_filter(CrExpr *predicate) {
     }
     node->predicate = cr_expr_retain(predicate);
     return df_finish_step(self, node);
+}
+
+static CrDf *df_drop_na(size_t n_cols, const char *const *cols) {
+    CrDf *self = df_self();
+    if (self->err.code != CR_OK)
+        return df_propagate_error(self, self->err.code, self->err.message);
+    CrPlanNode *node = cr_plan_create(CR_PLAN_DROP_NA, self->plan);
+    if (!node || !copy_col_names(node, n_cols, cols)) {
+        cr_plan_release(node);
+        return df_propagate_error(self, CR_ERR_OOM, "Out of memory");
+    }
+    return df_finish_step(self, node);
+}
+
+static CrDf *df_mutate_common(CrPlanKind kind, size_t n_exprs, CrExpr *const *exprs);
+
+static CrDf *df_fill_na(size_t n_exprs, CrExpr *const *exprs) {
+    return df_mutate_common(CR_PLAN_FILL_NA, n_exprs, exprs);
 }
 
 static CrDf *df_select(size_t n_cols, const char *const *cols) {
@@ -779,8 +801,8 @@ static void filter_morsel_worker(size_t start_morsel, size_t end_morsel,
 static bool apply_filter(CrExecFrame *f, const CrExpr *pred, CrError *err) {
     size_t n_in = f->sel ? f->sel_len : f->tbl->n_rows;
     if (n_in == 0) {
-        free(f->sel);
-        f->sel = (uint32_t *)malloc(sizeof(uint32_t));
+        cr_aligned_free(f->sel);
+        f->sel = (uint32_t *)cr_aligned_alloc(CR_SIMD_ALIGN, sizeof(uint32_t));
         f->sel_len = 0;
         return true;
     }
@@ -858,7 +880,187 @@ static bool apply_filter(CrExecFrame *f, const CrExpr *pred, CrError *err) {
     free(task.morsel_counts);
     free(task.morsel_errs);
 
-    free(f->sel);
+    cr_aligned_free(f->sel);
+    f->sel = out_sel;
+    f->sel_len = total;
+    return true;
+}
+
+typedef struct DropNaChunkTask {
+    const CrColumn *const *check_cols;
+    size_t n_check;
+    const uint32_t *in_sel;
+    size_t n_in;
+    uint32_t **morsel_sels;
+    size_t *morsel_counts;
+    CrError *morsel_errs;
+    CrArena *worker_arenas;
+} DropNaChunkTask;
+
+static void drop_na_morsel_worker(size_t start_morsel, size_t end_morsel,
+                                  size_t worker_id, void *ctx) {
+    DropNaChunkTask *t = (DropNaChunkTask *)ctx;
+    CrArena *arena = &t->worker_arenas[worker_id];
+    for (size_t m = start_morsel; m < end_morsel; m++) {
+        size_t s = m * CR_MORSEL_SIZE;
+        size_t e = s + CR_MORSEL_SIZE;
+        if (e > t->n_in) e = t->n_in;
+        uint32_t *sel = (uint32_t *)cr_arena_alloc(
+            arena, (e - s) * sizeof(uint32_t), sizeof(uint32_t));
+        if (!sel) {
+            cr_error_set(&t->morsel_errs[m], CR_ERR_OOM, "Out of memory");
+            continue;
+        }
+        size_t cnt = 0;
+        if (t->n_check == 1u) {
+            const CrColumn *col = t->check_cols[0];
+            if (t->in_sel) {
+                for (size_t i = s; i < e; i++) {
+                    uint32_t r = t->in_sel[i];
+                    if (cr_column_is_valid(col, r)) sel[cnt++] = r;
+                }
+            } else {
+                for (size_t r = s; r < e; r++) {
+                    if (cr_column_is_valid(col, r)) sel[cnt++] = (uint32_t)r;
+                }
+            }
+        } else {
+            for (size_t i = s; i < e; i++) {
+                uint32_t r = t->in_sel ? t->in_sel[i] : (uint32_t)i;
+                bool keep = true;
+                for (size_t c = 0; c < t->n_check; c++) {
+                    if (!cr_column_is_valid(t->check_cols[c], r)) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if (keep) sel[cnt++] = r;
+            }
+        }
+        t->morsel_sels[m] = sel;
+        t->morsel_counts[m] = cnt;
+    }
+}
+
+static bool apply_drop_na(CrExecFrame *f, size_t n_cols,
+                          char *const *col_names, CrError *err) {
+    size_t max_check = (n_cols > 0) ? n_cols : f->tbl->n_cols;
+    const CrColumn **check_cols =
+        max_check ? (const CrColumn **)calloc(max_check, sizeof(CrColumn *))
+                  : NULL;
+    if (max_check && !check_cols) {
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    size_t n_check = 0;
+    if (n_cols > 0) {
+        for (size_t i = 0; i < n_cols; i++) {
+            ptrdiff_t idx = cr_table_find_col(f->tbl, col_names[i]);
+            if (idx < 0) {
+                cr_error_set(err, CR_ERR_NOT_FOUND, "Column '%s' not found",
+                             col_names[i]);
+                free(check_cols);
+                return false;
+            }
+            if (f->tbl->cols[idx].validity) {
+                check_cols[n_check++] = &f->tbl->cols[idx];
+            }
+        }
+    } else {
+        for (size_t c = 0; c < f->tbl->n_cols; c++) {
+            if (f->tbl->cols[c].validity) {
+                check_cols[n_check++] = &f->tbl->cols[c];
+            }
+        }
+    }
+    if (n_check == 0) {
+        free(check_cols);
+        return true;
+    }
+
+    size_t n_in = f->sel ? f->sel_len : f->tbl->n_rows;
+    if (n_in == 0) {
+        free(check_cols);
+        cr_aligned_free(f->sel);
+        f->sel = (uint32_t *)cr_aligned_alloc(CR_SIMD_ALIGN, sizeof(uint32_t));
+        f->sel_len = 0;
+        return true;
+    }
+
+    CrThreadPool *pool = cr_pool_global();
+    size_t n_threads = cr_pool_num_threads(pool);
+    if (n_threads == 0) n_threads = 1u;
+    size_t n_morsels = (n_in + CR_MORSEL_SIZE - 1u) / CR_MORSEL_SIZE;
+    CrArena *worker_arenas = (CrArena *)calloc(n_threads, sizeof(CrArena));
+    DropNaChunkTask task = {
+        .check_cols = check_cols,
+        .n_check = n_check,
+        .in_sel = f->sel,
+        .n_in = n_in,
+        .morsel_sels = (uint32_t **)calloc(n_morsels, sizeof(uint32_t *)),
+        .morsel_counts = (size_t *)calloc(n_morsels, sizeof(size_t)),
+        .morsel_errs = (CrError *)calloc(n_morsels, sizeof(CrError)),
+        .worker_arenas = worker_arenas};
+    if (!worker_arenas || !task.morsel_sels || !task.morsel_counts ||
+        !task.morsel_errs) {
+        free(worker_arenas);
+        free(task.morsel_sels);
+        free(task.morsel_counts);
+        free(task.morsel_errs);
+        free(check_cols);
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    for (size_t w = 0; w < n_threads; w++) {
+        cr_arena_init(&worker_arenas[w], CR_MORSEL_SIZE * sizeof(uint32_t));
+    }
+    cr_pool_parallel_for(pool, n_morsels, 1u, drop_na_morsel_worker, &task);
+
+    size_t total = 0;
+    for (size_t m = 0; m < n_morsels; m++) {
+        if (task.morsel_errs[m].code != CR_OK) {
+            *err = task.morsel_errs[m];
+            for (size_t w = 0; w < n_threads; w++)
+                cr_arena_destroy(&worker_arenas[w]);
+            free(worker_arenas);
+            free(task.morsel_sels);
+            free(task.morsel_counts);
+            free(task.morsel_errs);
+            free(check_cols);
+            return false;
+        }
+        total += task.morsel_counts[m];
+    }
+
+    uint32_t *out_sel = (uint32_t *)cr_aligned_alloc(
+        CR_SIMD_ALIGN, (total > 0 ? total : 1u) * sizeof(uint32_t));
+    if (!out_sel) {
+        for (size_t w = 0; w < n_threads; w++)
+            cr_arena_destroy(&worker_arenas[w]);
+        free(worker_arenas);
+        free(task.morsel_sels);
+        free(task.morsel_counts);
+        free(task.morsel_errs);
+        free(check_cols);
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    size_t pos = 0;
+    for (size_t m = 0; m < n_morsels; m++) {
+        if (task.morsel_counts[m] > 0) {
+            memcpy(out_sel + pos, task.morsel_sels[m],
+                   task.morsel_counts[m] * sizeof(uint32_t));
+            pos += task.morsel_counts[m];
+        }
+    }
+    for (size_t w = 0; w < n_threads; w++) cr_arena_destroy(&worker_arenas[w]);
+    free(worker_arenas);
+    free(task.morsel_sels);
+    free(task.morsel_counts);
+    free(task.morsel_errs);
+    free(check_cols);
+
+    cr_aligned_free(f->sel);
     f->sel = out_sel;
     f->sel_len = total;
     return true;
@@ -869,19 +1071,101 @@ typedef struct MutateMorselTask {
     const uint32_t *sel;
     const CrExpr *expr;
     CrColumn *dst;
+    CrArena *worker_arenas;
     CrError err;
 } MutateMorselTask;
 
 static void mutate_morsel_worker(size_t start, size_t end, size_t worker_id,
                                  void *ctx) {
-    (void)worker_id;
     MutateMorselTask *t = (MutateMorselTask *)ctx;
+    CrArena *sa = t->worker_arenas ? &t->worker_arenas[worker_id] : NULL;
     CrError local_err;
     cr_error_clear(&local_err);
-    if (cr_expr_eval_into(t->expr, t->tbl, t->sel, start, end, t->dst, start,
-                          &local_err) != CR_OK) {
+    if (cr_expr_eval_into_arena(t->expr, t->tbl, t->sel, start, end, t->dst,
+                                start, sa, &local_err) != CR_OK) {
         t->err = local_err;
     }
+}
+
+static bool expr_may_produce_null(const CrExpr *e, const CrTable *tbl) {
+    if (!e) return false;
+    switch (e->kind) {
+        case CR_EXPR_LIT_I64:
+        case CR_EXPR_LIT_F64:
+        case CR_EXPR_LIT_BOOL:
+        case CR_EXPR_LIT_STR:
+        case CR_EXPR_IS_NA:
+            return false;
+        case CR_EXPR_COL: {
+            ptrdiff_t idx = cr_table_find_col(tbl, e->name);
+            return (idx >= 0 && tbl->cols[idx].validity != NULL);
+        }
+        case CR_EXPR_ALIAS:
+        case CR_EXPR_NOT:
+            return expr_may_produce_null(e->lhs, tbl);
+        case CR_EXPR_COALESCE:
+            return expr_may_produce_null(e->lhs, tbl) &&
+                   expr_may_produce_null(e->rhs, tbl);
+        default:
+            return expr_may_produce_null(e->lhs, tbl) ||
+                   expr_may_produce_null(e->rhs, tbl);
+    }
+}
+
+static bool eval_col_parallel(const CrTable *tbl, const uint32_t *sel,
+                              size_t n_out, const CrExpr *expr,
+                              const char *col_name, CrDType out_dtype,
+                              CrColumn *out_col, CrError *err) {
+    if (cr_column_init(out_col, col_name, out_dtype, n_out) != CR_OK) {
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    out_col->len = n_out;
+    out_col->storage->len = n_out;
+    if (expr_may_produce_null(expr, tbl) &&
+        cr_column_ensure_validity(out_col) != CR_OK) {
+        cr_column_destroy(out_col);
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    CrThreadPool *pool = cr_pool_global();
+    size_t nt = cr_pool_num_threads(pool);
+    if (nt == 0) nt = 1u;
+    CrArena *warenas =
+        (out_dtype == CR_TYPE_STR) ? (CrArena *)calloc(nt, sizeof(CrArena))
+                                   : NULL;
+    if (out_dtype == CR_TYPE_STR && !warenas) {
+        cr_column_destroy(out_col);
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    if (warenas) {
+        for (size_t w = 0; w < nt; w++) cr_arena_init(&warenas[w], 65536u);
+    }
+    MutateMorselTask task = {.tbl = tbl,
+                             .sel = sel,
+                             .expr = expr,
+                             .dst = out_col,
+                             .worker_arenas = warenas};
+    cr_error_clear(&task.err);
+    cr_pool_parallel_for(pool, n_out, CR_MORSEL_SIZE, mutate_morsel_worker,
+                         &task);
+    if (warenas) {
+        for (size_t w = 0; w < nt; w++) {
+            if (task.err.code == CR_OK) {
+                cr_arena_splice(&out_col->storage->str_arena, &warenas[w]);
+            } else {
+                cr_arena_destroy(&warenas[w]);
+            }
+        }
+        free(warenas);
+    }
+    if (task.err.code != CR_OK) {
+        *err = task.err;
+        cr_column_destroy(out_col);
+        return false;
+    }
+    return true;
 }
 
 typedef struct DfTakeChunkTask {
@@ -1101,23 +1385,9 @@ static bool apply_mutate(CrExecFrame *f, bool transmute, size_t n_exprs,
                     return false;
                 }
                 CrColumn new_col;
-                if (cr_column_init(&new_col, exprs[e]->name, out_dtype,
-                                   n_out) != CR_OK) {
-                    cr_table_release(out);
-                    cr_error_set(err, CR_ERR_OOM, "Out of memory");
-                    return false;
-                }
-                new_col.len = n_out;
-                MutateMorselTask task = {.tbl = out,
-                                         .sel = NULL,
-                                         .expr = exprs[e],
-                                         .dst = &new_col};
-                cr_error_clear(&task.err);
-                cr_pool_parallel_for(cr_pool_global(), n_out, CR_MORSEL_SIZE,
-                                     mutate_morsel_worker, &task);
-                if (task.err.code != CR_OK) {
-                    *err = task.err;
-                    cr_column_destroy(&new_col);
+                if (!eval_col_parallel(out, NULL, n_out, exprs[e],
+                                       exprs[e]->name, out_dtype, &new_col,
+                                       err)) {
                     cr_table_release(out);
                     return false;
                 }
@@ -1132,23 +1402,8 @@ static bool apply_mutate(CrExecFrame *f, bool transmute, size_t n_exprs,
             }
 
             CrColumn new_col;
-            if (cr_column_init(&new_col, exprs[e]->name, out_dtype, n_out) !=
-                CR_OK) {
-                cr_table_release(out);
-                cr_error_set(err, CR_ERR_OOM, "Out of memory");
-                return false;
-            }
-            new_col.len = n_out;
-            MutateMorselTask task = {.tbl = f->tbl,
-                                     .sel = f->sel,
-                                     .expr = exprs[e],
-                                     .dst = &new_col};
-            cr_error_clear(&task.err);
-            cr_pool_parallel_for(cr_pool_global(), n_out, CR_MORSEL_SIZE,
-                                 mutate_morsel_worker, &task);
-            if (task.err.code != CR_OK) {
-                *err = task.err;
-                cr_column_destroy(&new_col);
+            if (!eval_col_parallel(f->tbl, f->sel, n_out, exprs[e],
+                                   exprs[e]->name, out_dtype, &new_col, err)) {
                 cr_table_release(out);
                 return false;
             }
@@ -1163,7 +1418,7 @@ static bool apply_mutate(CrExecFrame *f, bool transmute, size_t n_exprs,
 
         cr_table_release(f->tbl);
         f->tbl = out;
-        free(f->sel);
+        cr_aligned_free(f->sel);
         f->sel = NULL;
         f->sel_len = n_out;
         if (transmute) frame_set_groups(f, 0, NULL);
@@ -1201,23 +1456,8 @@ static bool apply_mutate(CrExecFrame *f, bool transmute, size_t n_exprs,
                 cr_table_release(trans_out);
                 return false;
             }
-            if (cr_column_init(&new_col, exprs[e]->name, out_dtype,
-                               cur->n_rows) != CR_OK) {
-                cr_table_release(cur);
-                cr_table_release(trans_out);
-                cr_error_set(err, CR_ERR_OOM, "Out of memory");
-                return false;
-            }
-            new_col.len = cur->n_rows;
-
-            MutateMorselTask task = {
-                .tbl = cur, .sel = NULL, .expr = exprs[e], .dst = &new_col};
-            cr_error_clear(&task.err);
-            cr_pool_parallel_for(cr_pool_global(), cur->n_rows, CR_MORSEL_SIZE,
-                                 mutate_morsel_worker, &task);
-            if (task.err.code != CR_OK) {
-                *err = task.err;
-                cr_column_destroy(&new_col);
+            if (!eval_col_parallel(cur, NULL, cur->n_rows, exprs[e],
+                                   exprs[e]->name, out_dtype, &new_col, err)) {
                 cr_table_release(cur);
                 cr_table_release(trans_out);
                 return false;
@@ -1259,6 +1499,63 @@ static bool apply_mutate(CrExecFrame *f, bool transmute, size_t n_exprs,
     } else {
         f->tbl = cur;
     }
+    return true;
+}
+
+static bool apply_fill_na(CrExecFrame *f, size_t n_exprs,
+                          CrExpr *const *exprs, CrError *err) {
+    if (!frame_materialize(f, err)) return false;
+    CrTable *cur = cr_table_shallow_clone(f->tbl);
+    if (!cur) {
+        cr_error_set(err, CR_ERR_OOM, "Out of memory");
+        return false;
+    }
+    for (size_t e = 0; e < n_exprs; e++) {
+        const char *cname = exprs[e]->name;
+        ptrdiff_t idx = cr_table_find_col(cur, cname);
+        if (idx < 0) {
+            cr_error_set(err, CR_ERR_NOT_FOUND, "Column '%s' not found", cname);
+            cr_table_release(cur);
+            return false;
+        }
+        CrExpr *coal = cr_coalesce(cr_col(cname), exprs[e]->lhs);
+        if (!coal) {
+            cr_error_set(err, CR_ERR_OOM, "Out of memory");
+            cr_table_release(cur);
+            return false;
+        }
+        CrDType orig_dtype = cur->cols[idx].dtype;
+        CrDType out_dtype;
+        if (cr_expr_infer_type(coal, cur, &out_dtype, err) != CR_OK) {
+            cr_expr_release(cr_expr_retain(coal));
+            cr_table_release(cur);
+            return false;
+        }
+        /* Keep I32/DATE32 column dtype when filling with an in-range i64 literal. */
+        if ((orig_dtype == CR_TYPE_I32 || orig_dtype == CR_TYPE_DATE32) &&
+            out_dtype == CR_TYPE_I64 &&
+            exprs[e]->lhs->kind == CR_EXPR_LIT_I64 &&
+            exprs[e]->lhs->lit.i64 >= INT32_MIN &&
+            exprs[e]->lhs->lit.i64 <= INT32_MAX) {
+            out_dtype = orig_dtype;
+        }
+        if (!cur->cols[idx].validity && orig_dtype == out_dtype) {
+            cr_expr_release(cr_expr_retain(coal));
+            continue;
+        }
+        CrColumn new_col;
+        bool ok = eval_col_parallel(cur, NULL, cur->n_rows, coal, cname,
+                                    out_dtype, &new_col, err);
+        cr_expr_release(cr_expr_retain(coal));
+        if (!ok) {
+            cr_table_release(cur);
+            return false;
+        }
+        cr_column_destroy(&cur->cols[idx]);
+        cur->cols[idx] = new_col;
+    }
+    cr_table_release(f->tbl);
+    f->tbl = cur;
     return true;
 }
 
@@ -1707,6 +2004,12 @@ static bool execute_plan_frame(const CrPlanNode *node, CrExecFrame *out_frame,
     switch (node->kind) {
         case CR_PLAN_FILTER:
             ok = apply_filter(&f, node->predicate, err);
+            break;
+        case CR_PLAN_DROP_NA:
+            ok = apply_drop_na(&f, node->n_cols, node->col_names, err);
+            break;
+        case CR_PLAN_FILL_NA:
+            ok = apply_fill_na(&f, node->n_exprs, node->exprs, err);
             break;
         case CR_PLAN_SELECT:
             ok = apply_select(&f, node->n_cols, node->col_names, err);
