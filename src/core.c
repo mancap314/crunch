@@ -7,6 +7,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <malloc.h>
+static inline void *cr_os_aligned_alloc(size_t alignment, size_t size) {
+    return _aligned_malloc(size, alignment);
+}
+static inline void cr_os_aligned_free(void *ptr) {
+    _aligned_free(ptr);
+}
+#else
+static inline void *cr_os_aligned_alloc(size_t alignment, size_t size) {
+    return aligned_alloc(alignment, size);
+}
+static inline void cr_os_aligned_free(void *ptr) {
+    free(ptr);
+}
+#endif
+
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
 #include <sys/mman.h>
 #endif
@@ -101,7 +118,7 @@ static size_t g_lcache_live_n = 0;
 static void lcache_atexit(void) {
     pthread_mutex_lock(&g_lcache_mu);
     for (size_t i = 0; i < g_lcache_free_n; i++) {
-        free(g_lcache_free[i].ptr);
+        cr_os_aligned_free(g_lcache_free[i].ptr);
     }
     g_lcache_free_n = 0;
     g_lcache_free_bytes = 0;
@@ -191,7 +208,7 @@ void *cr_aligned_alloc(size_t alignment, size_t size) {
             return slot.ptr;
         }
         pthread_mutex_unlock(&g_lcache_mu);
-        void *p = aligned_alloc(alignment, padded);
+        void *p = cr_os_aligned_alloc(alignment, padded);
         if (p) {
             pthread_mutex_lock(&g_lcache_mu);
             lcache_live_insert(p, padded, alignment);
@@ -200,7 +217,7 @@ void *cr_aligned_alloc(size_t alignment, size_t size) {
         return p;
     }
 #endif
-    return aligned_alloc(alignment, padded);
+    return cr_os_aligned_alloc(alignment, padded);
 }
 
 void *cr_aligned_calloc(size_t alignment, size_t count, size_t elem_size) {
@@ -230,12 +247,12 @@ void cr_aligned_free(void *ptr) {
             return;
         }
         pthread_mutex_unlock(&g_lcache_mu);
-        free(ptr);
+        cr_os_aligned_free(ptr);
         return;
     }
     pthread_mutex_unlock(&g_lcache_mu);
 #endif
-    free(ptr);
+    cr_os_aligned_free(ptr);
 }
 
 void cr_arena_init(CrArena *arena, size_t default_block_size) {

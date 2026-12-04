@@ -5,7 +5,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 #define CR_CHECK(cond)                                                     \
     do {                                                                   \
@@ -38,8 +48,9 @@ static CrTable *make_io_sample(void) {
 }
 
 static void test_csv_roundtrip(void) {
-    const char *p1 = "/tmp/crunch_test1.csv";
-    const char *p2 = "/tmp/crunch_test2.csv";
+    char p1[512], p2[512];
+    make_tmp_path(p1, sizeof(p1), "crunch_test1.csv");
+    make_tmp_path(p2, sizeof(p2), "crunch_test2.csv");
     CrTable *src = make_io_sample();
 
     CR_CHECK(cr_df_from_table(src)->write_csv(p1, cr_csv_opts(.sep = ';')) ==
@@ -71,13 +82,14 @@ static void test_csv_roundtrip(void) {
     cr_table_release(r1);
     cr_table_release(r2);
     cr_table_release(src);
-    unlink(p1);
-    unlink(p2);
+    remove(p1);
+    remove(p2);
     printf("[test] CSV roundtrip PASSED.\n");
 }
 
 static void test_parquet_roundtrip(void) {
-    const char *p = "/tmp/crunch_test.parquet";
+    char p[512];
+    make_tmp_path(p, sizeof(p), "crunch_test.parquet");
     CrTable *src = make_io_sample();
 
     CrParquetCompression codecs[] = {
@@ -114,13 +126,14 @@ static void test_parquet_roundtrip(void) {
     cr_table_release(pback);
 
     cr_table_release(src);
-    unlink(p);
+    remove(p);
     printf("[test] Parquet roundtrip (ZSTD/GZIP/Uncompressed/Proj) PASSED.\n");
 }
 
 static void test_sqlite_roundtrip(void) {
-    const char *db = "/tmp/crunch_test.sqlite";
-    unlink(db);
+    char db[512];
+    make_tmp_path(db, sizeof(db), "crunch_test.sqlite");
+    remove(db);
     CrTable *src = make_io_sample();
 
     CR_CHECK(cr_df_from_table(src)->write_sqlite(db, "items", true) == CR_OK);
@@ -141,7 +154,7 @@ static void test_sqlite_roundtrip(void) {
     cr_table_release(qres);
 
     cr_table_release(src);
-    unlink(db);
+    remove(db);
     printf("[test] SQLite roundtrip PASSED.\n");
 }
 
@@ -176,10 +189,11 @@ static void test_postgres_copy_binary(void) {
 }
 
 static void test_xlsx_and_cross_pipeline(void) {
-    const char *xp = "/tmp/crunch_test.xlsx";
-    const char *pp = "/tmp/crunch_pipe.parquet";
-    unlink(xp);
-    unlink(pp);
+    char xp[512], pp[512];
+    make_tmp_path(xp, sizeof(xp), "crunch_test.xlsx");
+    make_tmp_path(pp, sizeof(pp), "crunch_pipe.parquet");
+    remove(xp);
+    remove(pp);
 
     CrTable *src = make_io_sample();
     CR_CHECK(cr_df_from_table(src)->write_xlsx(xp, "Sales2026") == CR_OK);
@@ -217,8 +231,8 @@ static void test_xlsx_and_cross_pipeline(void) {
 
     cr_table_release(final);
     cr_table_release(src);
-    unlink(xp);
-    unlink(pp);
+    remove(xp);
+    remove(pp);
     printf("[test] Excel .xlsx + cross-format pipeline PASSED.\n");
 }
 

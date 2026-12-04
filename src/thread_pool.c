@@ -6,7 +6,14 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 typedef struct CrParallelJob {
     CrParallelRangeFn fn;
@@ -125,7 +132,13 @@ static void *worker_main(void *arg) {
 }
 
 static size_t detect_num_cores(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long n = (long)si.dwNumberOfProcessors;
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n <= 1) return 1u;
     if (n > 64) return 64u;
     return (size_t)n;

@@ -5,14 +5,21 @@
 #include "crunch/thread_pool.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <zlib.h>
 #include <zstd.h>
 
@@ -2042,6 +2049,21 @@ static void read_pq_filtered_rg_worker(size_t start_k, size_t end_k,
 CrTable *cr_io_read_parquet_filtered(const char *path, CrParquetReadOpts opts,
                                      const CrExpr *exact_pred, CrError *err);
 
+static void pq_release_file_buf(uint8_t *file_buf, size_t file_len,
+                                bool is_mmap) {
+    if (!file_buf) return;
+    if (is_mmap) {
+#ifdef _WIN32
+        (void)file_len;
+        UnmapViewOfFile(file_buf);
+#else
+        munmap(file_buf, file_len);
+#endif
+    } else {
+        free(file_buf);
+    }
+}
+
 static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
                                       const CrExpr *exact_pred, CrError *err) {
     if (!path) {
@@ -2049,6 +2071,61 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
         return NULL;
     }
 
+    size_t file_len = 0;
+    uint8_t *file_buf = NULL;
+    bool is_mmap = false;
+
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        cr_error_set(err, CR_ERR_IO, "Failed to open '%s' (Win32 error %lu)",
+                     path, (unsigned long)GetLastError());
+        return NULL;
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart < 12) {
+        CloseHandle(hFile);
+        cr_error_set(err, CR_ERR_IO, "Invalid Parquet file '%s'", path);
+        return NULL;
+    }
+    file_len = (size_t)fsz.QuadPart;
+    if (!opts.no_mmap) {
+        HANDLE hMap =
+            CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (hMap) {
+            void *p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(hMap);
+            if (p) {
+                file_buf = (uint8_t *)p;
+                is_mmap = true;
+            }
+        }
+    }
+    if (!file_buf) {
+        file_buf = (uint8_t *)malloc(file_len);
+        if (!file_buf) {
+            CloseHandle(hFile);
+            cr_error_set(err, CR_ERR_OOM, "Out of memory reading '%s'", path);
+            return NULL;
+        }
+        size_t total = 0;
+        while (total < file_len) {
+            size_t rem = file_len - total;
+            DWORD chunk = rem > 0x40000000u ? 0x40000000u : (DWORD)rem;
+            DWORD nread = 0;
+            if (!ReadFile(hFile, file_buf + total, chunk, &nread, NULL) ||
+                nread == 0) {
+                free(file_buf);
+                CloseHandle(hFile);
+                cr_error_set(err, CR_ERR_IO, "Failed reading '%s'", path);
+                return NULL;
+            }
+            total += (size_t)nread;
+        }
+    }
+    CloseHandle(hFile);
+#else
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         cr_error_set(err, CR_ERR_IO, "Failed to open '%s': %s", path,
@@ -2061,9 +2138,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
         cr_error_set(err, CR_ERR_IO, "Invalid Parquet file '%s'", path);
         return NULL;
     }
-    size_t file_len = (size_t)st.st_size;
-    uint8_t *file_buf = NULL;
-    bool is_mmap = false;
+    file_len = (size_t)st.st_size;
     if (!opts.no_mmap) {
         void *p = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p != MAP_FAILED) {
@@ -2081,11 +2156,11 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
         }
     }
     close(fd);
+#endif
 
     if (memcmp(file_buf, "PAR1", 4u) != 0 ||
         memcmp(file_buf + file_len - 4u, "PAR1", 4u) != 0) {
-        if (is_mmap) munmap(file_buf, file_len);
-        else free(file_buf);
+        pq_release_file_buf(file_buf, file_len, is_mmap);
         cr_error_set(err, CR_ERR_IO, "Invalid PAR1 magic in '%s'", path);
         return NULL;
     }
@@ -2093,8 +2168,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
     uint32_t md_len = 0;
     memcpy(&md_len, file_buf + file_len - 8u, 4u);
     if (md_len == 0 || (size_t)md_len + 12u > file_len) {
-        if (is_mmap) munmap(file_buf, file_len);
-        else free(file_buf);
+        pq_release_file_buf(file_buf, file_len, is_mmap);
         cr_error_set(err, CR_ERR_IO, "Corrupt Parquet metadata length");
         return NULL;
     }
@@ -2102,8 +2176,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
     PqFileMeta meta;
     if (!parse_file_meta(file_buf + file_len - 8u - md_len, md_len, &meta)) {
         free_pq_meta(&meta);
-        if (is_mmap) munmap(file_buf, file_len);
-        else free(file_buf);
+        pq_release_file_buf(file_buf, file_len, is_mmap);
         cr_error_set(err, CR_ERR_IO, "Failed parsing Parquet footer metadata");
         return NULL;
     }
@@ -2117,8 +2190,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
         free(proj_schema_idx);
         free(proj_leaf_idx);
         free_pq_meta(&meta);
-        if (is_mmap) munmap(file_buf, file_len);
-        else free(file_buf);
+        pq_release_file_buf(file_buf, file_len, is_mmap);
         cr_error_set(err, CR_ERR_OOM, "Out of memory");
         return NULL;
     }
@@ -2142,8 +2214,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
                 free(proj_schema_idx);
                 free(proj_leaf_idx);
                 free_pq_meta(&meta);
-                if (is_mmap) munmap(file_buf, file_len);
-                else free(file_buf);
+                pq_release_file_buf(file_buf, file_len, is_mmap);
                 return NULL;
             }
         }
@@ -2377,8 +2448,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
             free(proj_schema_idx);
             free(proj_leaf_idx);
             free_pq_meta(&meta);
-            if (is_mmap) munmap(file_buf, file_len);
-            else free(file_buf);
+            pq_release_file_buf(file_buf, file_len, is_mmap);
             return out;
         }
         free(w_rg_tbls);
@@ -2399,8 +2469,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
         free(proj_schema_idx);
         free(proj_leaf_idx);
         free_pq_meta(&meta);
-        if (is_mmap) munmap(file_buf, file_len);
-        else free(file_buf);
+        pq_release_file_buf(file_buf, file_len, is_mmap);
         cr_error_set(err, CR_ERR_OOM, "Out of memory");
         return NULL;
     }
@@ -2439,8 +2508,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
             free(proj_schema_idx);
             free(proj_leaf_idx);
             free_pq_meta(&meta);
-            if (is_mmap) munmap(file_buf, file_len);
-            else free(file_buf);
+            pq_release_file_buf(file_buf, file_len, is_mmap);
             cr_error_set(err, CR_ERR_OOM, "Out of memory");
             return NULL;
         }
@@ -2600,8 +2668,7 @@ static CrTable *read_parquet_internal(const char *path, CrParquetReadOpts opts,
     free(proj_schema_idx);
     free(proj_leaf_idx);
     free_pq_meta(&meta);
-    if (is_mmap) munmap(file_buf, file_len);
-    else free(file_buf);
+    pq_release_file_buf(file_buf, file_len, is_mmap);
     return tbl;
 }
 

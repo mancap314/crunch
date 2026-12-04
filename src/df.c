@@ -708,7 +708,7 @@ static void frame_set_groups(CrExecFrame *f, size_t n, char *const *cols) {
 
 static void frame_destroy(CrExecFrame *f) {
     cr_table_release(f->tbl);
-    free(f->sel);
+    cr_aligned_free(f->sel);
     frame_set_groups(f, 0, NULL);
 }
 
@@ -756,7 +756,7 @@ static bool frame_materialize(CrExecFrame *f, CrError *err) {
     }
     cr_table_release(f->tbl);
     f->tbl = dense;
-    free(f->sel);
+    cr_aligned_free(f->sel);
     f->sel = NULL;
     f->sel_len = dense->n_rows;
     return true;
@@ -1748,8 +1748,8 @@ static bool apply_slice(CrExecFrame *f, size_t offset, size_t count,
         count = n_in - offset;
     }
 
-    uint32_t *new_sel =
-        (uint32_t *)malloc((count > 0 ? count : 1u) * sizeof(uint32_t));
+    uint32_t *new_sel = (uint32_t *)cr_aligned_alloc(
+        CR_SIMD_ALIGN, (count > 0 ? count : 1u) * sizeof(uint32_t));
     if (!new_sel) {
         cr_error_set(err, CR_ERR_OOM, "Out of memory");
         return false;
@@ -1759,7 +1759,7 @@ static bool apply_slice(CrExecFrame *f, size_t offset, size_t count,
     } else {
         for (size_t i = 0; i < count; i++) new_sel[i] = (uint32_t)(offset + i);
     }
-    free(f->sel);
+    cr_aligned_free(f->sel);
     f->sel = new_sel;
     f->sel_len = count;
     return true;

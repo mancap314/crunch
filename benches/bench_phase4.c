@@ -4,7 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <unistd.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -57,7 +67,8 @@ int main(void) {
            (t1 - t0) * 1000.0, ((double)N / 1e6) / (t1 - t0));
     cr_table_release(e2e);
 
-    const char *pq = "/tmp/crunch_p4_bench.parquet";
+    char pq[512];
+    make_tmp_path(pq, sizeof(pq), "crunch_p4_bench.parquet");
     double t2 = now_sec();
     cr_df_from_table(tbl)->write_parquet(
         pq, cr_parquet_write_opts(.compression = CR_PARQUET_ZSTD));
@@ -81,7 +92,7 @@ int main(void) {
            pq_opt->n_rows, (t7 - t6) * 1000.0);
     cr_table_release(pq_opt);
 
-    unlink(pq);
+    remove(pq);
     cr_table_release(tbl);
     return 0;
 }

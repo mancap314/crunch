@@ -5,7 +5,17 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -47,11 +57,12 @@ int main(void) {
 
     (void)cr_pool_global();
 
-    const char *csv_p = "/tmp/crunch_bench.csv";
-    const char *pq_z_p = "/tmp/crunch_bench_zstd.parquet";
-    const char *pq_u_p = "/tmp/crunch_bench_uncomp.parquet";
-    const char *sq_p = "/tmp/crunch_bench.sqlite";
-    unlink(sq_p);
+    char csv_p[512], pq_z_p[512], pq_u_p[512], sq_p[512];
+    make_tmp_path(csv_p, sizeof(csv_p), "crunch_bench.csv");
+    make_tmp_path(pq_z_p, sizeof(pq_z_p), "crunch_bench_zstd.parquet");
+    make_tmp_path(pq_u_p, sizeof(pq_u_p), "crunch_bench_uncomp.parquet");
+    make_tmp_path(sq_p, sizeof(sq_p), "crunch_bench.sqlite");
+    remove(sq_p);
 
     double t0 = now_sec();
     cr_df_from_table(tbl)->write_csv(csv_p, cr_csv_opts());
@@ -107,10 +118,10 @@ int main(void) {
     cr_table_release(sq_in);
     cr_table_release(sub);
 
-    unlink(csv_p);
-    unlink(pq_z_p);
-    unlink(pq_u_p);
-    unlink(sq_p);
+    remove(csv_p);
+    remove(pq_z_p);
+    remove(pq_u_p);
+    remove(sq_p);
     cr_table_release(tbl);
     return 0;
 }

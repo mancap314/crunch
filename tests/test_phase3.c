@@ -6,7 +6,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 #define CR_CHECK(cond)                                                     \
     do {                                                                   \
@@ -38,7 +48,8 @@ static void test_optimizer_and_pushdowns(void) {
     CR_CHECK(cr_table_add_f64(tbl, "val", vals, N) == CR_OK);
     CR_CHECK(cr_table_add_str(tbl, "tag", tags, N) == CR_OK);
 
-    const char *pq_path = "/tmp/crunch_opt_test.parquet";
+    char pq_path[512];
+    make_tmp_path(pq_path, sizeof(pq_path), "crunch_opt_test.parquet");
     CR_CHECK(cr_df_from_table(tbl)->write_parquet(
                  pq_path, cr_parquet_write_opts(.row_group_size = 100u)) ==
              CR_OK);
@@ -74,11 +85,12 @@ static void test_optimizer_and_pushdowns(void) {
 
     cr_table_release(res);
     cr_df_release(df);
-    unlink(pq_path);
+    remove(pq_path);
 
     /* 2. SQLite SQL projection + predicate pushdown */
-    const char *sq_path = "/tmp/crunch_opt_test.sqlite";
-    unlink(sq_path);
+    char sq_path[512];
+    make_tmp_path(sq_path, sizeof(sq_path), "crunch_opt_test.sqlite");
+    remove(sq_path);
     CR_CHECK(cr_df_from_table(tbl)->write_sqlite(sq_path, "items", true) ==
              CR_OK);
 
@@ -92,7 +104,7 @@ static void test_optimizer_and_pushdowns(void) {
     CR_CHECK(sv_eq(cr_column_get_sv(&sq_res->cols[1], 0), "even"));
 
     cr_table_release(sq_res);
-    unlink(sq_path);
+    remove(sq_path);
     cr_table_release(tbl);
     printf("[test] Optimizer, constant fold, and Parquet/SQLite pushdowns PASSED.\n");
 }

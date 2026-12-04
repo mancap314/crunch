@@ -5,15 +5,22 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && \
     (defined(__GNUC__) || defined(__clang__))
@@ -55,6 +62,54 @@ typedef struct CsvMappedFile {
 
 static bool map_file_ro(const char *path, CsvMappedFile *mf, CrError *err) {
     memset(mf, 0, sizeof(*mf));
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(
+        path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        cr_error_set(err, CR_ERR_IO, "Failed to open '%s' (Win32 error %lu)",
+                     path, (unsigned long)GetLastError());
+        return false;
+    }
+    LARGE_INTEGER file_size;
+    if (!GetFileSizeEx(hFile, &file_size)) {
+        DWORD e = GetLastError();
+        CloseHandle(hFile);
+        cr_error_set(err, CR_ERR_IO, "GetFileSizeEx failed on '%s' (Win32 error %lu)",
+                     path, (unsigned long)e);
+        return false;
+    }
+    if (file_size.QuadPart == 0) {
+        CloseHandle(hFile);
+        mf->data = "";
+        mf->size = 0;
+        mf->is_mmap = false;
+        return true;
+    }
+    HANDLE hMap = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hMap) {
+        DWORD e = GetLastError();
+        CloseHandle(hFile);
+        cr_error_set(err, CR_ERR_IO,
+                     "CreateFileMapping failed on '%s' (Win32 error %lu)",
+                     path, (unsigned long)e);
+        return false;
+    }
+    void *p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    DWORD map_err = p ? 0u : GetLastError();
+    CloseHandle(hMap);
+    CloseHandle(hFile);
+    if (!p) {
+        cr_error_set(err, CR_ERR_IO,
+                     "MapViewOfFile failed on '%s' (Win32 error %lu)",
+                     path, (unsigned long)map_err);
+        return false;
+    }
+    mf->data = (const char *)p;
+    mf->size = (size_t)file_size.QuadPart;
+    mf->is_mmap = true;
+    return true;
+#else
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         cr_error_set(err, CR_ERR_IO, "Failed to open '%s': %s", path,
@@ -89,11 +144,16 @@ static bool map_file_ro(const char *path, CsvMappedFile *mf, CrError *err) {
     mf->size = (size_t)st.st_size;
     mf->is_mmap = true;
     return true;
+#endif
 }
 
 static void unmap_file(CsvMappedFile *mf) {
     if (mf->is_mmap && mf->data) {
+#ifdef _WIN32
+        UnmapViewOfFile(mf->data);
+#else
         munmap((void *)mf->data, mf->size);
+#endif
     }
     memset(mf, 0, sizeof(*mf));
 }

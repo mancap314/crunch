@@ -1,15 +1,27 @@
 #include "crunch/crunch.h"
 
 #include <stdio.h>
-#include <unistd.h>
+#include <stdlib.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 int main(void) {
-    const char *csv_path = "/tmp/crunch_ex_sales.csv";
-    const char *pq_path = "/tmp/crunch_ex_sales.parquet";
-    const char *sq_path = "/tmp/crunch_ex_sales.sqlite";
-    const char *xlsx_path = "/tmp/crunch_ex_summary.xlsx";
-    unlink(sq_path);
-    unlink(xlsx_path);
+    char csv_path[512], pq_path[512], sq_path[512], xlsx_path[512];
+    make_tmp_path(csv_path, sizeof(csv_path), "crunch_ex_sales.csv");
+    make_tmp_path(pq_path, sizeof(pq_path), "crunch_ex_sales.parquet");
+    make_tmp_path(sq_path, sizeof(sq_path), "crunch_ex_sales.sqlite");
+    make_tmp_path(xlsx_path, sizeof(xlsx_path), "crunch_ex_summary.xlsx");
+    remove(sq_path);
+    remove(xlsx_path);
 
     /* Create seed dataset & export to CSV */
     const int64_t ids[] = {1, 2, 3, 4, 5, 6};
@@ -63,9 +75,9 @@ int main(void) {
     cr_table_print(from_xlsx, 10u);
 
     cr_table_release(from_xlsx);
-    unlink(csv_path);
-    unlink(pq_path);
-    unlink(sq_path);
-    unlink(xlsx_path);
+    remove(csv_path);
+    remove(pq_path);
+    remove(sq_path);
+    remove(xlsx_path);
     return 0;
 }

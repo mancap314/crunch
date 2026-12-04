@@ -4,7 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <unistd.h>
+
+static void make_tmp_path(char *out, size_t cap, const char *name) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out, cap, "%s\\%s", dir, name);
+#else
+    snprintf(out, cap, "/tmp/%s", name);
+#endif
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -54,7 +64,8 @@ int main(void) {
     cr_table_release(right);
 
     /* 2. Parquet Row-Group Pruning + Projection Pushdown on 2M rows (31 RGs) */
-    const char *pq = "/tmp/crunch_bench_opt.parquet";
+    char pq[512];
+    make_tmp_path(pq, sizeof(pq), "crunch_bench_opt.parquet");
     cr_df_from_table(left)->write_parquet(
         pq, cr_parquet_write_opts(.compression = CR_PARQUET_ZSTD,
                                   .row_group_size = 65536u));
@@ -68,7 +79,7 @@ int main(void) {
     printf("[2M Parquet] pushed filter+proj -> %zu rows in %.2f ms\n",
            pruned->n_rows, (t3 - t2) * 1000.0);
     cr_table_release(pruned);
-    unlink(pq);
+    remove(pq);
 
     /* 3. Fused filter + mutate on 2M rows (10% selectivity) */
     double t4 = now_sec();

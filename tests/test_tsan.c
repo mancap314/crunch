@@ -4,7 +4,16 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
+
+static const char *tmp_dir(void) {
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    return (dir && dir[0]) ? dir : ".";
+#else
+    return "/tmp";
+#endif
+}
 
 #define CR_CHECK(cond)                                                     \
     do {                                                                   \
@@ -23,10 +32,11 @@ typedef struct TsanWorkerArg {
 
 static void *tsan_worker(void *arg) {
     TsanWorkerArg *wa = (TsanWorkerArg *)arg;
-    char csv_path[128];
-    char pq_path[128];
-    snprintf(csv_path, sizeof(csv_path), "/tmp/crunch_tsan_%d.csv", wa->tid);
-    snprintf(pq_path, sizeof(pq_path), "/tmp/crunch_tsan_%d.parquet", wa->tid);
+    char csv_path[512];
+    char pq_path[512];
+    const char *td = tmp_dir();
+    snprintf(csv_path, sizeof(csv_path), "%s/crunch_tsan_%d.csv", td, wa->tid);
+    snprintf(pq_path, sizeof(pq_path), "%s/crunch_tsan_%d.parquet", td, wa->tid);
 
     for (int iter = 0; iter < 5; iter++) {
         /* 1. Filter + Mutate + GroupBy + Arrange */
@@ -70,8 +80,8 @@ static void *tsan_worker(void *arg) {
         cr_table_release(cv);
     }
 
-    unlink(csv_path);
-    unlink(pq_path);
+    remove(csv_path);
+    remove(pq_path);
     return NULL;
 }
 
